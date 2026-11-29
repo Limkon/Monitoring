@@ -102,13 +102,12 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
 
-      - name: Ensure .gitignore exists
+      - name: Ensure .gitignore entries exist
         run: |
-          echo "google-chrome.deb" >> .gitignore
-          echo "chromedriver_linux64.zip" >> .gitignore
-          echo "*.deb" >> .gitignore
-          echo "*.zip" >> .gitignore
-          echo "chrome/" >> .gitignore
+          # 幂等追加：仅在缺失时写入，避免每次运行重复膨胀 .gitignore（由 gitignore-cleanup 工作流兜底去重）
+          for entry in google-chrome.deb chromedriver_linux64.zip '*.deb' '*.zip' 'chrome/'; do
+            grep -qxF "$entry" .gitignore || echo "$entry" >> .gitignore
+          done
 
       - name: Commit and push changes
         run: |

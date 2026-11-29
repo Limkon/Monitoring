@@ -1,9 +1,9 @@
 import os
+import re
 import sys
 import requests
 import time
 import logging
-import traceback
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,27 +37,34 @@ class WebsiteMonitor:
         self.url_filename = Path(url_filename)
         self.readme_filename = Path(MonitorConfig.README_FILENAME)
 
+    # 合法域名：至少一个点分隔的两段、每段以字母数字开头结尾、可含连字符（支持 IDN 形式的 Unicode）
+    _HOSTNAME_RE = re.compile(
+        r"^(?!-)[\w-]{1,63}(?<!-)(\.(?!-)[\w-]{1,63}(?<!-))+$", re.UNICODE
+    )
+
     def normalize_url(self, url: str) -> str:
-        """标准化 URL"""
+        """标准化 URL：为缺少协议的裸域名自动补上 https://"""
         url = url.strip()
-        try:
-            parsed_url = urlparse(url)
-            if not parsed_url.scheme:
-                return "https://" + url
+        if not url:
             return url
-        except Exception:
+        if '://' in url:
             return url
+        if url.startswith('//'):
+            return 'https:' + url
+        return 'https://' + url
 
     def looks_like_url(self, url_str: str) -> bool:
-        """简单的 URL 格式验证"""
+        """校验 URL 的域名部分是否合法（过滤 'sni=xxx' 这类脏数据）"""
         if not isinstance(url_str, str) or not url_str.strip():
             return False
         try:
             parsed_url = urlparse(url_str.strip())
-            return bool(parsed_url.netloc and '.' in parsed_url.netloc) and \
-                   bool(parsed_url.scheme or parsed_url.path or parsed_url.netloc)
         except ValueError:
             return False
+        host = parsed_url.hostname
+        if not host or len(host) > 253:
+            return False
+        return bool(self._HOSTNAME_RE.match(host))
 
     def process_url_file(self) -> list:
         """读取并清洗 URL 文件，去重并排序"""
@@ -72,13 +79,14 @@ class WebsiteMonitor:
             logger.error(f"❌ 读取 {self.url_filename} 时发生错误: {e}")
             return []
 
-        valid_format_urls = [url for url in initial_urls if self.looks_like_url(url)]
-        normalized_urls = [self.normalize_url(url) for url in valid_format_urls]
-        
+        # 先标准化（补协议）再校验域名，过滤无效条目
+        normalized_urls = [self.normalize_url(url) for url in initial_urls]
+        valid_format_urls = [url for url in normalized_urls if self.looks_like_url(url)]
+
         # 去重并保持原始顺序
         unique_urls = []
         seen = set()
-        for url in normalized_urls:
+        for url in valid_format_urls:
             if url not in seen:
                 seen.add(url)
                 unique_urls.append(url)
@@ -89,7 +97,13 @@ class WebsiteMonitor:
         """创建一个带轻量重试的请求会话"""
         session = requests.Session()
         # 网络抖动时最多重试 1 次
-        retries = Retry(total=1, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504])
+        retries = Retry(
+            total=1,
+            backoff_factor=0.5,
+            status_forcelist=[500, 502, 503, 504],
+            respect_retry_after_header=True,
+            raise_on_status=False,  # 重试耗尽后返回原始响应（带状态码），而不是抛 RetryError
+        )
         adapter = HTTPAdapter(max_retries=retries)
         session.mount('http://', adapter)
         session.mount('https://', adapter)
@@ -113,10 +127,10 @@ class WebsiteMonitor:
         
         session = self._get_session()
         try:
-            start_time = time.time()
+            start_time = time.monotonic()
             response = session.get(url, timeout=MonitorConfig.REQUEST_TIMEOUT, headers=headers, allow_redirects=True)
-            end_time = time.time()
-            
+            end_time = time.monotonic()
+
             response_time_ms = (end_time - start_time) * 1000
             result["status_code"] = response.status_code
             result["response_time"] = f"{response_time_ms:.0f} ms"
@@ -142,7 +156,7 @@ class WebsiteMonitor:
         except requests.Timeout:
             result["status"] = "❌ 唤醒超时"
             result["error"] = f"超过 {MonitorConfig.REQUEST_TIMEOUT} 秒未响应"
-        except requests.exceptions.SSLError as e:
+        except requests.exceptions.SSLError:
             result["status"] = "❌ SSL证书错误"
             result["error"] = "证书过期或无效"
         except requests.exceptions.ConnectionError:
@@ -151,10 +165,12 @@ class WebsiteMonitor:
         except Exception as e:
             result["status"] = "❌ 异常"
             result["error"] = str(e).splitlines()[0] if str(e) else "未知错误"
+        finally:
+            session.close()
 
         if result["error"]:
             logger.warning(f"{result['status']} - {url} | 原因: {result.get('error')}")
-            
+
         return result
 
     def get_status_priority(self, status_str: str) -> int:

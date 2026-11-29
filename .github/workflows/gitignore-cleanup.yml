@@ -1,0 +1,64 @@
+name: Clean .gitignore
+
+# 定期去除 .gitignore 中的重复行（保留首次出现），防止历史遗留的重复条目再次累积
+on:
+  schedule:
+    - cron: '20 4 * * 1'  # 每周一 04:20 (UTC) 运行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gitignore-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deduplicate .gitignore
+        id: dedupe
+        run: |
+          set -euo pipefail
+          before=$(wc -l < .gitignore)
+          awk '{ if ($0 != "" && seen[$0]++) next; print }' .gitignore > .gitignore.tmp
+          mv .gitignore.tmp .gitignore
+          after=$(wc -l < .gitignore)
+          echo "removed=$((before - after))" >> "$GITHUB_OUTPUT"
+          echo ".gitignore: ${before} -> ${after} 行"
+
+      - name: Commit and push if changed
+        if: steps.dedupe.outputs.removed != '0'
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add .gitignore
+          git diff --cached --quiet && { echo "没有需要提交的变更。"; exit 0; }
+          git commit -m "chore: 清理 .gitignore 重复行（移除 ${{ steps.dedupe.outputs.removed }} 行）"
+
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          echo "当前分支是 $BRANCH"
+
+          MAX_RETRIES=3
+          for attempt in $(seq 1 $MAX_RETRIES); do
+            echo "同步远端并推送（第 ${attempt}/${MAX_RETRIES} 次）..."
+            git fetch origin "$BRANCH"
+            if git rebase -Xtheirs "origin/$BRANCH" && git push origin "HEAD:$BRANCH"; then
+              echo "推送成功。"
+              exit 0
+            fi
+            git rebase --abort || true
+            echo "第 ${attempt} 次同步失败，10 秒后重试..."
+            sleep 10
+          done
+
+          echo "::error::在 $MAX_RETRIES 次尝试后仍推送失败。"
+          exit 1
